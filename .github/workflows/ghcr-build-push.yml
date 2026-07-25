@@ -124,32 +124,54 @@ jobs:
         push: true
         tags: ghcr.io/${{ github.repository_owner }}/${{ steps.image.outputs.name }}:${{ steps.version.outputs.version }}
 
-    # Bump the chart's image values. In cross-repo mode this runs only on main — a
-    # code-repo feature branch must not rewrite the shared chart repo (the image was
-    # still built + pushed above under a branch tag for manual testing).
-    - name: Update Helm chart image tag
-      if: inputs.chart-repo == '' || github.ref_name == 'main'
+    # Cross-repo on a feature branch: mirror to the SAME-NAMED branch in the chart
+    # repo (created off main on first build), so the image bump accumulates there and a
+    # dev Argo app can pin `revision: <that branch>`. main lands on chart main + tag.
+    - name: Select chart branch
+      if: inputs.chart-repo != '' && github.ref_name != 'main'
+      working-directory: _chart
+      run: |
+        git checkout -B "${{ github.ref_name }}" "origin/${{ github.ref_name }}" 2>/dev/null \
+          || git checkout -B "${{ github.ref_name }}"
+
+    - name: Update chart image + appVersion (lockstep)
       run: |
         VALUES="${{ inputs.helm-values-path }}"
         [[ -n "${{ inputs.chart-repo }}" ]] && VALUES="_chart/${{ inputs.helm-values-path }}"
+        CHARTFILE="$(dirname "$VALUES")/Chart.yaml"
         yq -i '.${{ inputs.helm-image-path }}.repository = "ghcr.io/${{ github.repository_owner }}/${{ steps.image.outputs.name }}"' "$VALUES"
         yq -i '.${{ inputs.helm-image-path }}.tag = "${{ steps.version.outputs.version }}"' "$VALUES"
+        # Lockstep so ArgoCD's revision, the running image and appVersion are ONE number:
+        # appVersion always tracks the shipped image; the chart's SemVer version bumps to
+        # the tag on a mainline release (branch builds keep their SemVer version — the
+        # branch-slug tag isn't valid SemVer).
+        if [[ -f "$CHARTFILE" ]]; then
+          yq -i '.appVersion = "${{ steps.version.outputs.version }}"' "$CHARTFILE"
+          [[ "${{ github.ref_name }}" == "main" ]] && \
+            yq -i '.version = "${{ steps.version.outputs.version_plain }}"' "$CHARTFILE"
+        fi
 
-    - name: Commit and tag version
-      if: inputs.chart-repo == '' || github.ref_name == 'main'
+    - name: Commit, tag, push
       run: |
         git config --global user.name "github-actions[bot]"
         git config --global user.email "github-actions[bot]@users.noreply.github.com"
+        MSG="chore: ${{ steps.image.outputs.name }} -> ${{ steps.version.outputs.version }}"
         if [[ -n "${{ inputs.chart-repo }}" ]]; then
-          # Cross-repo: commit + tag on the chart repo's main (only reached on code main).
+          # Cross-repo: whole _chart is the chart, so add -A is safe.
           cd _chart
-          git add "${{ inputs.helm-values-path }}"
-          git commit -m "chore: bump ${{ steps.image.outputs.name }} image to ${{ steps.version.outputs.version }}"
-          git tag ${{ steps.version.outputs.version }}
-          git push origin HEAD:main ${{ steps.version.outputs.version }}
+          git add -A
+          git commit -m "$MSG"
+          if [[ "${{ github.ref_name }}" == "main" ]]; then
+            git tag ${{ steps.version.outputs.version }}
+            git push origin HEAD:main ${{ steps.version.outputs.version }}
+          else
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
         else
-          git add "${{ inputs.helm-values-path }}"
-          git commit -m "chore: bump image tag to ${{ steps.version.outputs.version }}"
+          CHARTDIR="$(dirname "${{ inputs.helm-values-path }}")"
+          git add "${{ inputs.helm-values-path }}" "$CHARTDIR/Chart.yaml" 2>/dev/null \
+            || git add "${{ inputs.helm-values-path }}"
+          git commit -m "$MSG"
           if [[ "${{ github.ref_name }}" == "main" ]]; then
             git tag ${{ steps.version.outputs.version }}
             git push origin HEAD:${{ github.ref_name }} ${{ steps.version.outputs.version }}
