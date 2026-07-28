@@ -137,7 +137,12 @@ jobs:
     - name: Update chart image + appVersion (lockstep)
       run: |
         VALUES="${{ inputs.helm-values-path }}"
-        [[ -n "${{ inputs.chart-repo }}" ]] && VALUES="_chart/${{ inputs.helm-values-path }}"
+        # An `if`, not `[[ ]] && ...`: a false one-liner as the last statement of a
+        # block makes the whole step exit non-zero under `bash -e`. See the branch
+        # guard below, where exactly that broke every non-main build.
+        if [[ -n "${{ inputs.chart-repo }}" ]]; then
+          VALUES="_chart/${{ inputs.helm-values-path }}"
+        fi
         CHARTFILE="$(dirname "$VALUES")/Chart.yaml"
         yq -i '.${{ inputs.helm-image-path }}.repository = "ghcr.io/${{ github.repository_owner }}/${{ steps.image.outputs.name }}"' "$VALUES"
         yq -i '.${{ inputs.helm-image-path }}.tag = "${{ steps.version.outputs.version }}"' "$VALUES"
@@ -147,8 +152,15 @@ jobs:
         # branch-slug tag isn't valid SemVer).
         if [[ -f "$CHARTFILE" ]]; then
           yq -i '.appVersion = "${{ steps.version.outputs.version }}"' "$CHARTFILE"
-          [[ "${{ github.ref_name }}" == "main" ]] && \
+          # Must be an `if`, not `[[ ]] && yq`. GitHub runs this with `bash -e`, and a
+          # step's exit status is that of its last command. On a non-main branch the
+          # `[[ ]]` is false, so the && list returned 1 as the final statement of the
+          # script and the step failed -- after the image had already been built and
+          # pushed, leaving the chart bump uncommitted. An `if` with a false condition
+          # returns 0, so the branch path now completes.
+          if [[ "${{ github.ref_name }}" == "main" ]]; then
             yq -i '.version = "${{ steps.version.outputs.version_plain }}"' "$CHARTFILE"
+          fi
         fi
 
     - name: Commit, tag, push
