@@ -6,12 +6,23 @@ name: Reusable - Build and Push to GHCR
 # get tagged <branch-slug>-<short-sha> instead of bumping the shared vX.Y.Z
 # sequence, so it's obvious at a glance an image didn't come from main.
 #
-# Argo CD services keep their chart in its OWN repo (the helm-charts group), not
-# in the code repo. Set `chart-repo` and the image bump + vX.Y.Z tag land THERE,
-# checked out with the org secret REDBULL_WRITE_TOKEN (the default GITHUB_TOKEN is
-# scoped to the calling repo and can't push to another repo). Leave `chart-repo`
-# empty for repos that still vendor their chart (e.g. mock-segment-connectivity,
-# whose chart stays in the workflows repo).
+# Argo CD services keep their chart in the redbull-platform repo (under
+# gitops/charts/<service>/), not in the code repo. Set `chart-repo` and the image bump +
+# version tag land THERE, checked out with the org secret REDBULL_WRITE_TOKEN (the default
+# GITHUB_TOKEN is scoped to the calling repo and can't push to another repo). Leave
+# `chart-repo` empty for repos that still vendor their chart (e.g.
+# mock-segment-connectivity, whose chart stays in the workflows repo).
+#
+# The chart repo is now SHARED by every service, which changes three things versus the
+# old repo-per-chart layout, all of them here rather than in the callers:
+#   · the vX.Y.Z sequence is namespaced per chart (tags are `<chart>/vX.Y.Z`), so two
+#     services cannot consume each other's numbers;
+#   · the bump commit is scoped to the chart directory, never `git add -A`;
+#   · the push retries on top of a rebase, because every service now pushes to the same
+#     branch of the same repo and they genuinely race.
+# A non-main branch does NOT touch the shared chart repo at all — it would have to invent
+# a branch there, and nothing reads it. Branch builds publish an image only; deploying one
+# is a hand-edit of the tag in gitops/charts/<service>/values.yaml.
 
 on:
   workflow_call:
@@ -22,7 +33,7 @@ on:
         type: string
         default: ""
       helm-values-path:
-        description: "Path to the Helm chart's values.yaml to bump. Relative to the CHART repo root when chart-repo is set (usually 'values.yaml'), otherwise to the calling repo."
+        description: "Path to the Helm chart's values.yaml to bump. Relative to the CHART repo root when chart-repo is set (e.g. 'gitops/charts/<service>/values.yaml'), otherwise to the calling repo. Its DIRECTORY is the chart: it scopes the bump commit and names the version tag."
         required: false
         type: string
         default: "deploy/helm/values.yaml"
@@ -37,7 +48,7 @@ on:
         type: string
         default: "image"
       chart-repo:
-        description: "owner/name of a SEPARATE repo holding the Helm chart (the helm-charts group). When set, the image bump + vX.Y.Z tag land in that repo via secrets.REDBULL_WRITE_TOKEN, not the calling repo. Empty = chart is vendored in the calling repo (legacy)."
+        description: "owner/name of a SEPARATE repo holding the Helm chart (today: team-redbull/redbull-platform). When set, the image bump + <chart>/vX.Y.Z tag land in that repo via secrets.REDBULL_WRITE_TOKEN, not the calling repo, and only on main. Empty = chart is vendored in the calling repo (legacy)."
         required: false
         type: string
         default: ""
@@ -61,11 +72,14 @@ jobs:
         # pre-first-job commit and silently overwrite its Helm value bump.
         ref: ${{ github.ref_name }}
 
-    # Cross-repo chart: check the chart repo out under _chart. Its OWN vX.Y.Z tags
+    # Cross-repo chart: check the chart repo out under _chart. Its `<chart>/vX.Y.Z` tags
     # drive the version, and the bump + tag + push land there. Needs a token with
     # write access to the chart repo — the default GITHUB_TOKEN is this-repo-only.
+    #
+    # main only: a branch build publishes an image and stops, so there is nothing to
+    # check out (and nothing to invent a branch for in a repo shared by every service).
     - name: Checkout chart repo
-      if: inputs.chart-repo != ''
+      if: inputs.chart-repo != '' && github.ref_name == 'main'
       uses: actions/checkout@v4
       with:
         repository: ${{ inputs.chart-repo }}
@@ -85,16 +99,36 @@ jobs:
     - name: Generate version
       id: version
       run: |
-        # The vX.Y.Z sequence lives wherever the tag will be created: the chart
-        # repo when cross-repo, else this repo.
+        # The version sequence lives wherever the tag will be created: the chart repo
+        # when cross-repo, else this repo. In a SHARED chart repo the sequence is
+        # namespaced by the chart directory — tags are `<chart>/vX.Y.Z`, so each service
+        # keeps its own counter instead of consuming a repo-wide one. The image tag
+        # pushed to GHCR stays a bare vX.Y.Z either way.
         TAGDIR="."
-        [[ -n "${{ inputs.chart-repo }}" ]] && TAGDIR="_chart"
+        TAG_PREFIX=""
+        if [[ -n "${{ inputs.chart-repo }}" ]]; then
+          TAGDIR="_chart"
+          CHART_DIR="$(dirname "${{ inputs.helm-values-path }}")"
+          # Only namespace the sequence when the chart is in a SUBDIRECTORY of the chart
+          # repo. A caller still on the old repo-per-chart layout passes
+          # helm-values-path: values.yaml, so CHART_DIR is "." — prefixing with "./" there
+          # would match no existing tag (restarting the sequence at v1.0.0 and OVERWRITING
+          # a published image tag) and then fail on `git tag "./v1.0.0"`, which is not a
+          # valid ref. This matters because callers pin @main: they pick this file up
+          # before their own values-path change merges.
+          if [[ "$CHART_DIR" != "." ]]; then
+            TAG_PREFIX="$(basename "$CHART_DIR")/"
+          fi
+        fi
+        echo "tag_prefix=$TAG_PREFIX" >> "$GITHUB_OUTPUT"
         if [[ "${{ github.ref_name }}" == "main" ]]; then
-          LATEST_TAG=$(git -C "$TAGDIR" tag -l "v*.*.*" | sort -V | tail -n1)
+          LATEST_TAG=$(git -C "$TAGDIR" tag -l "${TAG_PREFIX}v*.*.*" | sort -V | tail -n1)
           if [[ -z "$LATEST_TAG" ]]; then
             VERSION="v1.0.0"
           else
-            IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST_TAG#v}"
+            # Strip any `<chart>/` prefix, then the leading v. Works for both layouts.
+            BASE="${LATEST_TAG##*/}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${BASE#v}"
             PATCH=$((PATCH + 1))
             VERSION="v${MAJOR}.${MINOR}.${PATCH}"
           fi
@@ -124,17 +158,14 @@ jobs:
         push: true
         tags: ghcr.io/${{ github.repository_owner }}/${{ steps.image.outputs.name }}:${{ steps.version.outputs.version }}
 
-    # Cross-repo on a feature branch: mirror to the SAME-NAMED branch in the chart
-    # repo (created off main on first build), so the image bump accumulates there and a
-    # dev Argo app can pin `revision: <that branch>`. main lands on chart main + tag.
-    - name: Select chart branch
-      if: inputs.chart-repo != '' && github.ref_name != 'main'
-      working-directory: _chart
-      run: |
-        git checkout -B "${{ github.ref_name }}" "origin/${{ github.ref_name }}" 2>/dev/null \
-          || git checkout -B "${{ github.ref_name }}"
-
+    # A feature branch used to be mirrored to a same-named branch in the per-service
+    # chart repo, so a dev Argo app could pin `revision: <that branch>`. That mechanism is
+    # gone: the chart lives in the shared redbull-platform repo, whose branches are not a
+    # per-service namespace, and Argo renders every chart from that repo's main. A branch
+    # build therefore publishes its image and stops — deploying one is a hand-edit of the
+    # tag in gitops/charts/<service>/values.yaml.
     - name: Update chart image + appVersion (lockstep)
+      if: inputs.chart-repo == '' || github.ref_name == 'main'
       run: |
         VALUES="${{ inputs.helm-values-path }}"
         # An `if`, not `[[ ]] && ...`: a false one-liner as the last statement of a
@@ -164,29 +195,45 @@ jobs:
         fi
 
     - name: Commit, tag, push
+      if: inputs.chart-repo == '' || github.ref_name == 'main'
       run: |
         git config --global user.name "github-actions[bot]"
         git config --global user.email "github-actions[bot]@users.noreply.github.com"
         MSG="chore: ${{ steps.image.outputs.name }} -> ${{ steps.version.outputs.version }}"
+        TAG="${{ steps.version.outputs.tag_prefix }}${{ steps.version.outputs.version }}"
         if [[ -n "${{ inputs.chart-repo }}" ]]; then
-          # Cross-repo: whole _chart is the chart, so add -A is safe.
+          # Cross-repo. The chart is a DIRECTORY in a repo shared with every other
+          # service, so:
+          #   · stage only that directory — `git add -A` here would sweep in anything
+          #     else the checkout left dirty and commit it under this service's name;
+          #   · push with a rebase-retry — two services building at the same time both
+          #     push to this one branch, and the loser gets a non-fast-forward that no
+          #     amount of re-running fixes on its own;
+          #   · tag AFTER the branch push succeeds, so the tag names the commit that
+          #     actually landed rather than a pre-rebase one.
+          CHART_DIR="$(dirname "${{ inputs.helm-values-path }}")"
           cd _chart
-          git add -A
+          git add "$CHART_DIR"
           git commit -m "$MSG"
-          if [[ "${{ github.ref_name }}" == "main" ]]; then
-            git tag ${{ steps.version.outputs.version }}
-            git push origin HEAD:main ${{ steps.version.outputs.version }}
-          else
-            git push origin "HEAD:${{ github.ref_name }}"
-          fi
+          pushed=""
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:main; then pushed=1; break; fi
+            echo "push rejected (attempt $attempt) — rebasing onto origin/main and retrying"
+            git fetch origin main
+            git rebase origin/main || { echo "rebase failed; a human needs to look"; exit 1; }
+            sleep $((RANDOM % 5 + 2))
+          done
+          if [[ -z "$pushed" ]]; then echo "could not push after 5 attempts"; exit 1; fi
+          git tag "$TAG"
+          git push origin "$TAG"
         else
           CHARTDIR="$(dirname "${{ inputs.helm-values-path }}")"
           git add "${{ inputs.helm-values-path }}" "$CHARTDIR/Chart.yaml" 2>/dev/null \
             || git add "${{ inputs.helm-values-path }}"
           git commit -m "$MSG"
           if [[ "${{ github.ref_name }}" == "main" ]]; then
-            git tag ${{ steps.version.outputs.version }}
-            git push origin HEAD:${{ github.ref_name }} ${{ steps.version.outputs.version }}
+            git tag "$TAG"
+            git push origin HEAD:${{ github.ref_name }} "$TAG"
           else
             git push origin HEAD:${{ github.ref_name }}
           fi
