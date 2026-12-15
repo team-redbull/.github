@@ -130,3 +130,9 @@ considering what to prune.
   fire on delete events too). `ghcr-cleanup-on-delete.yml` only manages
   GHCR tags for the `image-name` you give it; it doesn't care what your
   build job does or what registry it publishes to.
+
+## License
+
+Copyright (c) 2026 the Authors listed in [LICENSE](LICENSE). All rights reserved.
+This repository is visible for viewing only: copying, running, modifying or using it
+in any way requires written permission from all of the Authors.
